@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="th">
+<head>
+<!-- ใช้ pinets (AGPL-3.0) และ lightweight-charts (Apache-2.0) -->
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>My Chart</title>
+<style>
+  html,body{margin:0;height:100%;height:100dvh;background:#131722;color:#d1d4dc;font:13px system-ui}
+  body{display:flex;flex-direction:column}
+  header{display:flex;gap:12px;flex-wrap:wrap;align-items:center;padding:8px}
+  select,button,textarea{background:#1e222d;color:inherit;border:1px solid #363a45;border-radius:4px;padding:5px 9px}
+  button.on{background:#2962ff}
+  #chart{flex:1;min-height:0}
+  #chart{min-height:420px!important}textarea{width:100%;height:120px;box-sizing:border-box;font-family:monospace}
+  footer{padding:8px}
+  #msg{color:#f7a600;white-space:pre-wrap}
+  a{color:#5b9cf6}
+</style>
+</head>
+<body>
+<header>
+  <select id="symbol"></select>
+  <span id="tfs"></span>
+  <details><summary>อินดิเคเตอร์</summary><div id="inds"></div></details>
+</header>
+<div id="chart"></div>
+<footer>
+  <textarea id="code" spellcheck="false">//@version=5
+indicator("EMA Cross", overlay=true)
+f = ta.ema(close, 9)
+s = ta.ema(close, 21)
+plot(f, "fast", color=color.aqua)
+plot(s, "slow", color=color.orange)
+plotshape(ta.crossover(f, s), "buy", shape.triangleup, location.belowbar, color.green)
+plotshape(ta.crossunder(f, s), "sell", shape.triangledown, location.abovebar, color.red)</textarea>
+  <button id="run">รัน</button> <button id="clear">ล้าง</button> <button id="cmp">เทียบสูตรกับ pinets</button>
+  <span id="msg"></span>
+  <div>Charts by <a href="https://www.tradingview.com/" target="_blank">TradingView</a> Lightweight Charts™</div>
+</footer>
+<script type="module">
+const lc = await import('https://cdn.jsdelivr.net/npm/lightweight-charts@5.0.8/+esm')
+  .catch(() => import('https://esm.sh/lightweight-charts@5.0.8'))
+  .catch(e => { document.getElementById('msg').textContent = 'โหลดไลบรารีกราฟไม่ได้: ' + e.message; throw e; });
+const { createChart, createSeriesMarkers, CandlestickSeries, LineSeries, HistogramSeries } = lc;
+let pinetsLib;
+async function runPine(bars, code) {
+  pinetsLib ??= await import('https://cdn.jsdelivr.net/npm/pinets@0.13.1/+esm').catch(() => import('https://esm.sh/pinets@0.13.1'));
+  const { plots } = await new pinetsLib.PineTS(bars.map(b => ({ ...b }))).run(code);
+  return plots;
+}
+"use strict";
+const sma = (x, n) => x.map((_, i) => {
+    if (i < n - 1)
+        return NaN;
+    let s = 0;
+    for (let j = i - n + 1; j <= i; j++)
+        s += x[j];
+    return s / n;
+});
+// Pine: seed ด้วย SMA ของ n ค่าแรก แล้วเฉลี่ยแบบ recursive
+const recursive = (x, n, a) => {
+    const seed = sma(x, n);
+    let prev = NaN;
+    return x.map((v, i) => (prev = Number.isNaN(prev) ? seed[i] : a * v + (1 - a) * prev));
+};
+const ema = (x, n) => recursive(x, n, 2 / (n + 1));
+const rma = (x, n) => recursive(x, n, 1 / n);
+function bollinger(x, n = 20, k = 2) {
+    const mid = sma(x, n);
+    const dev = x.map((_, i) => {
+        if (i < n - 1)
+            return NaN;
+        let s = 0;
+        for (let j = i - n + 1; j <= i; j++)
+            s += (x[j] - mid[i]) ** 2;
+        return k * Math.sqrt(s / n); // population
+    });
+    return { mid, upper: mid.map((m, i) => m + dev[i]), lower: mid.map((m, i) => m - dev[i]) };
+}
+function rsi(x, n = 14) {
+    const ch = x.map((v, i) => (i ? v - x[i - 1] : NaN));
+    const up = rma(ch.map(c => (Number.isNaN(c) ? NaN : Math.max(c, 0))), n);
+    const dn = rma(ch.map(c => (Number.isNaN(c) ? NaN : Math.max(-c, 0))), n);
+    return up.map((u, i) => (Number.isNaN(u) ? NaN : dn[i] === 0 ? 100 : 100 - 100 / (1 + u / dn[i])));
+}
+function macd(x, fast = 12, slow = 26, sig = 9) {
+    const f = ema(x, fast), s = ema(x, slow);
+    const line = f.map((v, i) => v - s[i]);
+    const signal = ema(line, sig);
+    return { line, signal, hist: line.map((v, i) => v - signal[i]) };
+}
+function supertrend(b, n = 10, factor = 3) {
+    const tr = b.map((c, i) => i
+        ? Math.max(c.high - c.low, Math.abs(c.high - b[i - 1].close), Math.abs(c.low - b[i - 1].close))
+        : c.high - c.low);
+    const atr = rma(tr, n);
+    const value = [], dir = []; // dir -1 = ขาขึ้น (เหมือน Pine)
+    let pu = 0, pl = 0;
+    b.forEach((c, i) => {
+        const mid = (c.high + c.low) / 2;
+        let u = mid + factor * atr[i], l = mid - factor * atr[i];
+        const pc = i ? b[i - 1].close : NaN;
+        if (!(l > pl || pc < pl))
+            l = pl;
+        if (!(u < pu || pc > pu))
+            u = pu;
+        let d;
+        if (i === 0 || Number.isNaN(atr[i - 1]))
+            d = 1;
+        else if (value[i - 1] === pu)
+            d = c.close > u ? -1 : 1;
+        else
+            d = c.close < l ? 1 : -1;
+        dir.push(d);
+        value.push(Number.isNaN(atr[i]) ? NaN : d === -1 ? l : u);
+        pu = Number.isNaN(u) ? 0 : u;
+        pl = Number.isNaN(l) ? 0 : l;
+    });
+    return { value, dir };
+}
+"use strict";
+async function history(symbol, tf, signal) {
+    const r = await fetch(`https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=${tf}&limit=1000`, { signal });
+    if (!r.ok)
+        throw new Error(`Binance ${r.status}`);
+    return (await r.json()).map((k) => ({
+        openTime: k[0], open: +k[1], high: +k[2], low: +k[3], close: +k[4], volume: +k[5], closeTime: k[6],
+    }));
+}
+function live(symbol, tf, onBar, onDrop) {
+    const ws = new WebSocket(`wss://stream.binance.com:9443/ws/${symbol.toLowerCase()}@kline_${tf}`);
+    ws.onmessage = e => {
+        const k = JSON.parse(e.data).k;
+        onBar({ openTime: k.t, open: +k.o, high: +k.h, low: +k.l, close: +k.c, volume: +k.v, closeTime: k.T });
+    };
+    ws.onclose = onDrop;
+    return () => { ws.onclose = ws.onmessage = null; ws.close(); };
+}
+"use strict";
+const $ = (id) => document.getElementById(id);
+const SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'PAXGUSDT'], TFS = ['5m', '15m', '1h', '4h', '1d'];
+let symbol = 'BTCUSDT', tf = '1h', bars = [], script = '';
+let gen = 0, pineRun = 0, abort = new AbortController(), stop = () => { };
+const chart = createChart($('chart'), {
+    autoSize: true,
+    layout: { background: { color: '#131722' }, textColor: '#d1d4dc', attributionLogo: true },
+    grid: { vertLines: { color: '#1e222d' }, horzLines: { color: '#1e222d' } },
+    timeScale: { timeVisible: true },
+});
+const candles = chart.addSeries(CandlestickSeries);
+const markers = createSeriesMarkers(candles, []);
+const t = (ms) => (ms / 1000);
+const pts = (v, color) => bars.map((b, i) => Number.isFinite(v[i]) ? { time: t(b.openTime), value: v[i], ...(color && { color: color(i) }) } : { time: t(b.openTime) });
+const candle = (b) => ({ time: t(b.openTime), open: b.open, high: b.high, low: b.low, close: b.close });
+const close = () => bars.map(b => b.close);
+const INDICATORS = {
+    'EMA 50': { calc: () => [{ data: pts(ema(close(), 50)), color: '#f7a600' }] },
+    'SMA 200': { calc: () => [{ data: pts(sma(close(), 200)), color: '#e040fb' }] },
+    'BB 20/2': { calc: () => { const r = bollinger(close()); return [r.upper, r.mid, r.lower].map(v => ({ data: pts(v), color: '#2196f3' })); } },
+    'SuperTrend 10/3': { calc: () => { const r = supertrend(bars); return [{ data: pts(r.value, i => r.dir[i] < 0 ? '#26a69a' : '#ef5350') }]; } },
+    'RSI 14': { pane: true, calc: () => [{ data: pts(rsi(close())), color: '#7e57c2' }] },
+    'MACD 12/26/9': { pane: true, calc: () => {
+            const r = macd(close());
+            return [
+                { data: pts(r.hist, i => r.hist[i] >= 0 ? '#26a69a' : '#ef5350'), hist: true },
+                { data: pts(r.line), color: '#2962ff' }, { data: pts(r.signal), color: '#ff6d00' }
+            ];
+        } },
+};
+const active = new Set();
+let indSeries = {}, pineSeries = [];
+function addLine(l, pane) {
+    const s = chart.addSeries(l.hist ? HistogramSeries : LineSeries, { ...(l.color && { color: l.color }), priceLineVisible: false, lastValueVisible: false }, pane);
+    s.setData(l.data);
+    return s;
+}
+function rebuild() {
+    Object.values(indSeries).flat().forEach(s => chart.removeSeries(s));
+    indSeries = {};
+    let pane = 0;
+    for (const name of active) {
+        const ind = INDICATORS[name], p = ind.pane ? ++pane : 0;
+        indSeries[name] = ind.calc().map(l => addLine(l, p));
+    }
+    drawPine();
+}
+function clearPine() {
+    pineRun++;
+    pineSeries.forEach(s => chart.removeSeries(s));
+    pineSeries = [];
+    markers.setMarkers([]);
+}
+async function drawPine() {
+    const run = ++pineRun;
+    if (!script || !bars.length)
+        return;
+    try {
+        const plots = await runPine(bars, script);
+        if (run !== pineRun)
+            return; // ผลเก่า ทิ้ง
+        clearPine();
+        const pane = /overlay\s*=\s*true/.test(script) ? 0 : 1 + [...active].filter(n => INDICATORS[n].pane).length;
+        const marks = [];
+        for (const [title, plot] of Object.entries(plots)) {
+            const opt = plot.options ?? {};
+            const style = String(opt.style ?? '').toLowerCase();
+            if (style.includes('shape') || opt.shape) {
+                for (const d of plot.data) {
+                    if (!d.value)
+                        continue;
+                    const o = { ...opt, ...d.options };
+                    const down = String(o.shape).toLowerCase().includes('down');
+                    const above = String(o.location).toLowerCase().includes('above');
+                    marks.push({ time: t(d.time), position: above ? 'aboveBar' : 'belowBar',
+                        shape: down ? 'arrowDown' : 'arrowUp', color: o.color ?? '#2962ff', text: o.text ?? title });
+                }
+            }
+            else {
+                const data = plot.data.map((d) => typeof d.value === 'number' && Number.isFinite(d.value)
+                    ? { time: t(d.time), value: d.value, color: d.options?.color ?? opt.color ?? '#2962ff' }
+                    : { time: t(d.time) });
+                pineSeries.push(addLine({ data }, pane));
+            }
+        }
+        markers.setMarkers(marks.sort((a, b) => a.time - b.time));
+        $('msg').textContent = Object.keys(plots).length ? 'รันแล้ว' : 'รันแล้ว แต่ไม่มี plot';
+    }
+    catch (e) {
+        if (run !== pineRun)
+            return;
+        clearPine();
+        $('msg').textContent = 'โค้ดผิด: ' + (e instanceof Error ? e.message : String(e));
+    }
+}
+async function load() {
+    const mine = ++gen; // กันข้อมูลเก่ามาทับ
+    abort.abort();
+    abort = new AbortController();
+    stop();
+    stop = () => { };
+    clearPine();
+    bars = [];
+    candles.setData([]);
+    rebuild();
+    const retry = () => { if (mine !== gen)
+        return; $('msg').textContent = 'หลุดการเชื่อมต่อ กำลังลองใหม่'; setTimeout(() => mine === gen && load(), 3000); };
+    try {
+        const h = await history(symbol, tf, abort.signal);
+        if (mine !== gen)
+            return;
+        bars = h;
+        candles.setData(bars.map(candle));
+        rebuild();
+        chart.timeScale().fitContent();
+        $('msg').textContent = '';
+        stop = live(symbol, tf, b => {
+            if (mine !== gen)
+                return;
+            const last = bars[bars.length - 1];
+            if (b.openTime < last.openTime)
+                return;
+            const isNew = b.openTime > last.openTime;
+            if (isNew)
+                bars.push(b);
+            else
+                bars[bars.length - 1] = b;
+            candles.update(candle(b));
+            for (const [name, series] of Object.entries(indSeries))
+                INDICATORS[name].calc().forEach((l, i) => series[i].update(l.data[l.data.length - 1]));
+            if (isNew)
+                drawPine(); // สคริปต์ Pine คำนวณใหม่เมื่อขึ้นแท่งใหม่
+        }, retry);
+    }
+    catch {
+        retry();
+    }
+}
+for (const s of SYMBOLS)
+    $('symbol').add(new Option(s));
+$('symbol').onchange = e => { symbol = e.target.value; load(); };
+for (const x of TFS) {
+    const b = document.createElement('button');
+    b.textContent = x;
+    b.className = x === tf ? 'on' : '';
+    b.onclick = () => { tf = x; [...$('tfs').children].forEach(c => c.className = c === b ? 'on' : ''); load(); };
+    $('tfs').append(b);
+}
+for (const name of Object.keys(INDICATORS)) {
+    const label = document.createElement('label'), box = document.createElement('input');
+    box.type = 'checkbox';
+    box.onchange = () => { box.checked ? active.add(name) : active.delete(name); clearPine(); rebuild(); };
+    label.append(box, name + ' ');
+    $('inds').append(label);
+}
+$('run').onclick = () => { script = $('code').value; $('msg').textContent = 'กำลังรัน…'; drawPine(); };
+$('clear').onclick = () => { script = ''; clearPine(); $('msg').textContent = ''; };
+load();
+"use strict";
+async function compare() {
+    const out = [];
+    const bars = await history('BTCUSDT', '1h', new AbortController().signal);
+    const c = bars.map(b => b.close), bb = bollinger(c), m = macd(c);
+    const mine = { ema: ema(c, 50), sma: sma(c, 200), bbu: bb.upper, bbl: bb.lower,
+        st: supertrend(bars).value, rsi: rsi(c), macd: m.line, sig: m.signal };
+    const plots = await runPine(bars, `//@version=5
+indicator("cmp")
+[mid, u, l] = ta.bb(close, 20, 2)
+[st, d] = ta.supertrend(3, 10)
+[ml, sg, h] = ta.macd(close, 12, 26, 9)
+plot(ta.ema(close, 50), "ema")
+plot(ta.sma(close, 200), "sma")
+plot(u, "bbu")
+plot(l, "bbl")
+plot(st, "st")
+plot(ta.rsi(close, 14), "rsi")
+plot(ml, "macd")
+plot(sg, "sig")`);
+    for (const [k, v] of Object.entries(mine)) {
+        let ok = 0, total = 0;
+        v.forEach((x, i) => {
+            if (!Number.isFinite(x))
+                return;
+            total++;
+            if (Math.abs(x - plots[k].data[i].value) < 1e-6)
+                ok++;
+        });
+        out.push(k + ' ' + `ตรง ${ok}/${total}`);
+    }
+    return out.join(' | ');
+}
+document.getElementById('cmp').onclick = async () => {
+  $('msg').textContent = 'กำลังเทียบ…';
+  try { $('msg').textContent = await compare(); } catch (e) { $('msg').textContent = 'เทียบไม่ได้: ' + e.message; }
+};
+</script>
+</body>
+</html>
